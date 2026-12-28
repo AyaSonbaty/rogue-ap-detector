@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rogue AP Detector</title>
+  <link rel="icon" href="data:,">
+  <style>
+    :root {
+      --bg: #f3f4f6;
+      --card: #ffffff;
+      --text: #111827;
+      --muted: #6b7280;
+      --line: #e5e7eb;
+      --safe: #15803d;
+      --alert: #b91c1c;
+      --warn: #b45309;
+      --idle: #4b5563;
+      --alert-row: #fee2e2;
+      --cleared-row: #dcfce7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 16px 24px;
+      background: #111827;
+      color: #ffffff;
+    }
+    header h1 { margin: 0; font-size: 1.25rem; }
+    #backend { font-size: 0.9rem; color: #d1d5db; }
+    #backend.down { color: #fca5a5; font-weight: 600; }
+    main { max-width: 1320px; margin: 0 auto; padding: 20px; }
+    .banner {
+      border-radius: 14px;
+      color: #ffffff;
+      padding: 28px 28px 22px;
+      margin-bottom: 16px;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
+    }
+    .banner .title {
+      font-size: clamp(2.2rem, 7vw, 4rem);
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      line-height: 1.05;
+    }
+    .banner .subtitle { font-size: 1.15rem; margin-top: 6px; }
+    .banner .meta { font-size: 0.95rem; margin-top: 14px; opacity: 0.92; }
+    .banner.safe { background: var(--safe); }
+    .banner.alert { background: var(--alert); animation: pulse 1s ease-in-out infinite alternate; }
+    .banner.warn { background: var(--warn); }
+    .banner.idle { background: var(--idle); }
+    @keyframes pulse {
+      from { filter: brightness(1); }
+      to { filter: brightness(1.25); }
+    }
+    .stale { opacity: 0.55; }
+    .pill {
+      display: inline-block;
+      margin-right: 8px;
+      padding: 2px 10px;
+      border-radius: 999px;
+      font-weight: 700;
+      font-size: 0.85rem;
+      background: rgba(255, 255, 255, 0.22);
+    }
+    h2 { font-size: 1.1rem; margin: 28px 0 10px; }
+    .table-wrap {
+      overflow-x: auto;
+      background: var(--card);
+      border-radius: 10px;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { background: #f9fafb; color: var(--muted); font-weight: 600; white-space: nowrap; }
+    tr.ev-alert td { background: var(--alert-row); }
+    tr.ev-cleared td { background: var(--cleared-row); }
+    td.event { min-width: 150px; }
+    td.reasons { min-width: 220px; overflow-wrap: anywhere; }
+    .mono { font-family: Consolas, "Cascadia Mono", ui-monospace, monospace; }
+    .nowrap { white-space: nowrap; }
+    .muted { color: var(--muted); }
+    footer { color: var(--muted); font-size: 0.8rem; margin-top: 18px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Rogue AP (Evil Twin) Detector</h1>
+    <span id="backend">Connecting to backend...</span>
+  </header>
+
+  <main>
+    <section id="devices" aria-live="polite">
+      <div class="banner idle">
+        <div class="title">WAITING</div>
+        <div class="subtitle">No device has reported yet.</div>
+      </div>
+    </section>
+
+    <h2>Events (ALERT / CLEARED)</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Event</th>
+            <th>Device</th>
+            <th>SSID</th>
+            <th>Suspect BSSID</th>
+            <th>Encryption</th>
+            <th>Channel</th>
+            <th>RSSI</th>
+            <th>Reasons</th>
+          </tr>
+        </thead>
+        <tbody id="events">
+          <tr><td colspan="9" class="muted">No events yet.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <footer>A BSSID mismatch is a strong indicator, not proof. The page refreshes every 3 seconds.</footer>
+  </main>
+
+  <script>
+    "use strict";
+
+    (function () {
+      const POLL_MS = 3000;
+      const REQUEST_TIMEOUT_MS = 2500;
+
+      const STATE_VIEW = {
+        ALERT: { css: "alert", title: "ALERT", subtitle: "Suspicious AP (possible Evil Twin)" },
+        SAFE: { css: "safe", title: "SAFE", subtitle: "Only the learned access point(s) are visible" },
+        TRUSTED_NOT_SEEN: { css: "warn", title: "TRUSTED AP NOT SEEN", subtitle: "Nothing verified, so this is not \"safe\"" },
+        NOT_LEARNED: { css: "warn", title: "NOT LEARNED", subtitle: "Press the button on the device to learn the trusted network" },
+        LEARNING: { css: "warn", title: "LEARNING", subtitle: "The device is scanning to learn the trusted network" }
+      };
+
+      const devicesEl = document.getElementById("devices");
+      const eventsEl = document.getElementById("events");
+      const backendEl = document.getElementById("backend");
+
+      // Every value from the API is inserted with textContent, never as HTML.
+      function el(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) {
+          node.className = className;
+        }
+        if (text !== undefined) {
+          node.textContent = text;
+        }
+        return node;
+      }
+
+      function formatTime(iso) {
+        const date = new Date(iso);
+        return Number.isNaN(date.getTime()) ? String(iso) : date.toLocaleString();
+      }
+
+      function formatDuration(totalSeconds) {
+        const s = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+        const h = Math.floor(s / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        const sec = s % 60;
+        if (h > 0) {
+          return h + "h " + m + "m";
+        }
+        return m > 0 ? m + "m " + sec + "s" : sec + "s";
+      }
+
+      async function getJson(url) {
+        const controller = new AbortController();
+        const timer = setTimeout(function () { controller.abort(); }, REQUEST_TIMEOUT_MS);
+        try {
+          const response = await fetch(url, { cache: "no-store", signal: controller.signal });
+          if (!response.ok) {
+            throw new Error("HTTP " + response.status);
+          }
+          return await response.json();
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      function renderDevices(devices) {
+        devicesEl.replaceChildren();
+        if (!Array.isArray(devices) || devices.length === 0) {
+          const waiting = el("div", "banner idle");
+          waiting.append(el("div", "title", "WAITING"), el("div", "subtitle", "No device has reported yet."));
+          devicesEl.append(waiting);
+          return;
+        }
+
+        for (const d of devices) {
+          const view = STATE_VIEW[d.lastState] || { css: "idle", title: d.lastState || "UNKNOWN", subtitle: "Waiting for the first heartbeat" };
+          const banner = el("div", "banner " + (d.online ? view.css : "idle"));
+
+          if (d.online) {
+            banner.append(el("div", "title", view.title), el("div", "subtitle", view.subtitle));
+          } else {
+            banner.append(
+              el("div", "title", "DEVICE OFFLINE"),
+              el("div", "subtitle", "No contact for " + formatDuration(d.secondsSinceLastSeen) + " (last reported state: " + d.lastState + ")")
+            );
+          }
+
+          const meta = el("div", "meta");
+          meta.append(
+            el("span", "pill", d.online ? "ONLINE" : "OFFLINE"),
+            document.createTextNode(
+              "Device " + d.deviceId +
+              " | trusted SSID \"" + d.trustedSsid + "\"" +
+              " | last seen " + formatDuration(d.secondsSinceLastSeen) + " ago" +
+              " | uptime " + formatDuration(d.uptimeSeconds)
+            )
+          );
+          banner.append(meta);
+          devicesEl.append(banner);
+        }
+      }
+
+      function renderEvents(events) {
+        eventsEl.replaceChildren();
+        if (!Array.isArray(events) || events.length === 0) {
+          const row = el("tr");
+          const cell = el("td", "muted", "No events yet.");
+          cell.colSpan = 9;
+          row.append(cell);
+          eventsEl.append(row);
+          return;
+        }
+
+        for (const e of events) {
+          const isAlert = e.state === "ALERT";
+          const row = el("tr", isAlert ? "ev-alert" : "ev-cleared");
+          row.append(
+            el("td", "nowrap", formatTime(e.receivedAtUtc)),
+            el("td", "event", isAlert ? "ALERT: Suspicious AP (possible Evil Twin)" : "CLEARED"),
+            el("td", "mono nowrap", e.deviceId),
+            el("td", "", e.ssid),
+            el("td", "mono nowrap", e.suspectBssid),
+            el("td", "", e.encryption),
+            el("td", "", String(e.channel)),
+            el("td", "nowrap", e.rssi + " dBm"),
+            el("td", "reasons", Array.isArray(e.reasons) ? e.reasons.join("; ") : "")
+          );
+          eventsEl.append(row);
+        }
+      }
+
+      async function poll() {
+        try {
+          const results = await Promise.all([
+            getJson("/api/devices/status"),
+            getJson("/api/alerts/latest?count=50")
+          ]);
+          renderDevices(results[0]);
+          renderEvents(results[1]);
+          devicesEl.classList.remove("stale");
+          backendEl.classList.remove("down");
+          backendEl.textContent = "Backend connected, updated " + new Date().toLocaleTimeString();
+        } catch (error) {
+          devicesEl.classList.add("stale");
+          backendEl.classList.add("down");
+          backendEl.textContent = "Backend unreachable, retrying... (" + (error && error.message ? error.message : String(error)) + ")";
+        } finally {
+          setTimeout(poll, POLL_MS);
+        }
+      }
+
+      poll();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+# Secrets: copy secrets.example.h to secrets.h and keep it local
+secrets.h
+.env
+
+# Build output and IDE files
+bin/
+obj/
+.vs/
+.vscode/
+*.user
